@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -11,9 +13,10 @@ import (
 
 type redBook struct{ requestClient }
 
-func (r redBook) parseShareUrl(shareUrl string) (*VideoParseInfo, error) {
-	client := r.newClient()
-	videoRes, err := client.R().
+func (r redBook) parseShareUrl(ctx context.Context, shareUrl string) (*VideoParseInfo, error) {
+	client := r.newClient(SourceRedBook)
+	// 桌面 UA 的无登录请求会被服务端 302 到登录页，必须使用移动端 UA
+	videoRes, err := client.R().SetContext(ctx).
 		SetHeader(HttpHeaderUserAgent, DefaultUserAgent).
 		Get(shareUrl)
 	if err != nil {
@@ -23,28 +26,40 @@ func (r redBook) parseShareUrl(shareUrl string) (*VideoParseInfo, error) {
 	if videoRes.IsError() {
 		return nil, ErrNoMedia
 	}
+	return parseNoteInfoFromHtml(videoRes.Body())
+}
 
-	re := regexp.MustCompile(`(?s)window.__INITIAL_STATE__\s*=\s*(.*?)</script>`)
-	findRes := re.FindSubmatch(videoRes.Body())
+// parseNoteInfoFromHtml 从笔记页 HTML 的 __INITIAL_STATE__ 中提取笔记数据。
+// 兼容两种页面结构：移动端 noteData.data.noteData（当前返回），
+// 桌面端 note.noteDetailMap.<noteId>.note（旧结构，保留兼容）。
+func parseNoteInfoFromHtml(body []byte) (*VideoParseInfo, error) {
+	// (?s) 使 . 匹配换行，兼容带换行缩进的页面
+	re := regexp.MustCompile(`(?s)window\.__INITIAL_STATE__\s*=\s*(.*?)</script>`)
+	findRes := re.FindSubmatch(body)
 	if len(findRes) < 2 {
 		return nil, errors.New("parse video json info from html fail")
 	}
 
-	jsonBytes := findRes[1]
+	jsonBytes := bytes.TrimSpace(findRes[1])
+
 	if gjson.GetBytes(jsonBytes, "noteData.hasError").Bool() {
 		return nil, ErrNoMedia
 	}
-
-	nodeId := gjson.GetBytes(jsonBytes, "note.currentNoteId").String()
 	data := gjson.GetBytes(jsonBytes, "noteData.data.noteData")
-	if !data.Exists() {
+	if !data.IsObject() {
+		nodeId := gjson.GetBytes(jsonBytes, "note.currentNoteId").String()
 		data = gjson.GetBytes(jsonBytes, fmt.Sprintf("note.noteDetailMap.%s.note", nodeId))
 	}
-	if !data.Exists() {
+	if !data.IsObject() {
 		return nil, ErrNoMedia
 	}
 
-	videoUrl := data.Get("video.media.stream.h264.0.masterUrl").String()
+	// 小红书为 h264 分享流烧录了水印（作者昵称+小红书 logo），h265 转码流无水印，
+	// 故优先取 h265；老页面可能只有 h264 流，回退兼容
+	videoUrl := data.Get("video.media.stream.h265.0.masterUrl").String()
+	if len(videoUrl) <= 0 {
+		videoUrl = data.Get("video.media.stream.h264.0.masterUrl").String()
+	}
 
 	// 获取图集图片地址
 	imagesObjArr := data.Get("imageList").Array()
@@ -80,14 +95,23 @@ func (r redBook) parseShareUrl(shareUrl string) (*VideoParseInfo, error) {
 		}
 	}
 
+	// 无视频且无图片说明页面是空壳（如被风控重定向到登录页），按解析失败处理
+	if len(videoUrl) <= 0 && len(images) <= 0 {
+		return nil, ErrNoMedia
+	}
+
 	parseInfo := &VideoParseInfo{
 		Title:    data.Get("title").String(),
-		VideoUrl: data.Get("video.media.stream.h264.0.masterUrl").String(),
+		VideoUrl: videoUrl,
 		CoverUrl: redBookImageURL(data.Get("imageList.0")),
 		Images:   images,
 	}
 	parseInfo.Author.Uid = data.Get("user.userId").String()
+	// 桌面端字段为 nickname，移动端为 nickName
 	parseInfo.Author.Name = data.Get("user.nickname").String()
+	if parseInfo.Author.Name == "" {
+		parseInfo.Author.Name = data.Get("user.nickName").String()
+	}
 	parseInfo.Author.Avatar = data.Get("user.avatar").String()
 
 	if parseInfo.VideoUrl == "" && len(images) == 0 {

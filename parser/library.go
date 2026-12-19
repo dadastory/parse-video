@@ -28,11 +28,11 @@ func NewClient(client *http.Client) *Client {
 
 type requestClient struct{ factory func() *resty.Client }
 
-func (c requestClient) newClient() *resty.Client {
+func (c requestClient) newClient(source string) *resty.Client {
 	if c.factory != nil {
-		return c.factory()
+		return c.factory().SetResponseBodyLimit(maxParseResponseBytes)
 	}
-	return newClient()
+	return newClient(source)
 }
 
 // Parse accepts either a sharing URL or the original surrounding sharing text.
@@ -51,12 +51,12 @@ func (c *Client) Parse(ctx context.Context, text string) (*VideoParseInfo, error
 	}
 	client := requestClient{factory: func() *resty.Client {
 		native := c.httpClient
-		return resty.NewWithClient(&native).OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error { req.SetContext(ctx); return ctx.Err() })
+		return resty.NewWithClient(&native)
 	}}
 	for _, info := range sourceInfoMapping(client) {
 		for _, host := range info.VideoShareUrlDomain {
 			if strings.EqualFold(strings.TrimPrefix(strings.ToLower(u.Hostname()), "www."), strings.TrimPrefix(host, "www.")) {
-				result, err := info.VideoShareUrlParser.parseShareUrl(u.String())
+				result, err := parseWithTimeout(ctx, info.VideoShareUrlParser.parseShareUrl, u.String())
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
